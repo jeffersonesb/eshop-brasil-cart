@@ -112,7 +112,7 @@
 
         button:disabled {
             opacity: .45;
-            cursor: wait;
+            cursor: not-allowed;
         }
 
         .hint {
@@ -164,6 +164,13 @@
         .price {
             font-weight: 800;
             white-space: nowrap;
+        }
+
+        .old-price {
+            color: var(--muted);
+            text-decoration: line-through;
+            font-size: 12px;
+            font-weight: 400;
         }
 
         .result button {
@@ -296,7 +303,8 @@
 
             <div class="hint">
                 Somente resultados do catálogo brasileiro.
-                O preço só entra no carrinho depois de confirmado em BRL.
+                Os preços são consultados automaticamente na Nintendo.
+                Adicione ao carrinho após a confirmação.
             </div>
 
             <div class="status" id="status" role="status"></div>
@@ -496,8 +504,10 @@
             const query = $('#search').value.trim();
 
             if (query.length < 2) {
+                ++requestNo;
                 setStatus('Digite pelo menos 2 caracteres.');
                 $('#results').innerHTML = '';
+                $('#searchBtn').disabled = false;
                 return;
             }
 
@@ -572,10 +582,20 @@
                 }
 
                 setStatus(
-                    `${hits.length} resultado(s). Consulte o preço para adicionar.`
+                    `${hits.length} resultado(s). Consultando preços na Nintendo...`
                 );
 
-                hits.forEach(hit => {
+
+                // ==========================================
+                // EXIBIÇÃO DOS RESULTADOS E PREÇOS
+                // ==========================================
+
+                const priceTasks = hits.map(hit => async () => {
+
+                    if (currentRequest !== requestNo) {
+                        return;
+                    }
+
                     const element = document.createElement('div');
                     element.className = 'result';
 
@@ -596,32 +616,104 @@
 
                     meta.append(name, small);
 
+                    const priceArea = document.createElement('div');
+                    priceArea.className = 'meta';
+
                     const price = document.createElement('div');
                     price.className = 'price';
-                    price.textContent = 'Consultar preço';
+                    price.textContent = 'Consultando preço...';
+
+                    const priceNote = document.createElement('div');
+                    priceNote.className = 'small';
+
+                    priceArea.append(price, priceNote);
 
                     const button = document.createElement('button');
-                    button.textContent = 'Ver preço';
+                    button.textContent = 'Aguarde';
+                    button.disabled = true;
 
-                    button.onclick = () => {
-                        addGame(hit, button, price);
-                    };
-
-                    element.append(meta, price, button);
-
+                    element.append(meta, priceArea, button);
                     $('#results').append(element);
+
+                    try {
+                        const confirmed = await fetchNintendoPrice(hit.nsuid);
+
+                        if (currentRequest !== requestNo) {
+                            return;
+                        }
+
+                        price.textContent = money(confirmed.value);
+
+                        if (confirmed.discounted) {
+                            priceNote.innerHTML = '';
+
+                            const oldPrice = document.createElement('span');
+                            oldPrice.className = 'old-price';
+                            oldPrice.textContent =
+                                money(confirmed.regularPrice);
+
+                            const saleLabel = document.createElement('span');
+                            saleLabel.className = 'good';
+                            saleLabel.textContent = 'Promoção';
+
+                            priceNote.append(saleLabel, ' · ', oldPrice);
+
+                        } else {
+                            priceNote.textContent =
+                                'Preço oficial confirmado';
+                        }
+
+                        if (cart.some(item => item.id === confirmed.id)) {
+                            button.textContent = 'Já está no carrinho';
+                            button.disabled = true;
+
+                        } else {
+                            button.textContent = 'Adicionar ao carrinho';
+                            button.disabled = false;
+
+                            button.onclick = () => {
+                                addGame(hit, confirmed, button);
+                            };
+                        }
+
+                    } catch (error) {
+                        if (currentRequest !== requestNo) {
+                            return;
+                        }
+
+                        price.textContent = 'Preço indisponível';
+                        priceNote.textContent = error.message;
+
+                        button.textContent = 'Indisponível';
+                        button.disabled = true;
+                    }
                 });
 
+
+                // Executa no máximo três consultas simultâneas.
+
+                await runWithLimit(priceTasks, 3);
+
+                if (currentRequest === requestNo) {
+                    setStatus(
+                        `${hits.length} resultado(s) com consulta de preço concluída.`
+                    );
+                }
+
             } catch (error) {
-                setStatus(
-                    `Não foi possível pesquisar: ${error.message}. ` +
-                    'A busca pode estar temporariamente indisponível ' +
-                    'ou bloqueada pelo navegador.',
-                    'warn'
-                );
+                if (currentRequest === requestNo) {
+                    setStatus(
+                        `Não foi possível pesquisar: ${error.message}. ` +
+                        'A busca pode estar temporariamente indisponível ' +
+                        'ou bloqueada pelo navegador.',
+                        'warn'
+                    );
+                }
 
             } finally {
-                $('#searchBtn').disabled = false;
+                if (currentRequest === requestNo) {
+                    $('#searchBtn').disabled = false;
+                }
             }
         }
 
@@ -630,112 +722,138 @@
         // CONSULTA DE PREÇO NA NINTENDO
         // ==========================================
 
-        async function addGame(hit, button, priceElement) {
-            button.disabled = true;
-            button.textContent = 'Consultando...';
+        async function fetchNintendoPrice(titleId) {
+            const id = String(titleId).replace(/\D/g, '');
 
-            try {
-                const id = String(hit.nsuid).replace(/\D/g, '');
+            if (!/^\d{14}$/.test(id)) {
+                throw new Error('Identificador do jogo inválido.');
+            }
 
-                if (!/^\d{14}$/.test(id)) {
-                    throw new Error(
-                        'O catálogo não forneceu um identificador de 14 dígitos.'
-                    );
-                }
+            const response = await fetch(
+                `${PRICE_API}?id=${encodeURIComponent(id)}`
+            );
 
-                const url =
-                    `${PRICE_API}?id=${encodeURIComponent(id)}`;
-
-                const response = await fetch(url);
-
-                if (!response.ok) {
-                    throw new Error(
-                        `Preço retornou HTTP ${response.status}`
-                    );
-                }
-
-                const data = await response.json();
-
-                if (data.country !== 'BR') {
-                    throw new Error(
-                        'A Nintendo não confirmou a região Brasil.'
-                    );
-                }
-
-                const priceData =
-                    data.prices?.find(
-                        item => String(item.title_id) === id
-                    ) || data.prices?.[0];
-
-                if (
-                    !priceData?.regular_price ||
-                    priceData.regular_price.currency !== 'BRL'
-                ) {
-                    throw new Error(
-                        'Preço brasileiro em BRL não disponível para este título.'
-                    );
-                }
-
-                const regularPrice = Number(
-                    priceData.regular_price.raw_value
+            if (!response.ok) {
+                throw new Error(
+                    `Consulta retornou HTTP ${response.status}`
                 );
+            }
 
-                if (!Number.isFinite(regularPrice)) {
-                    throw new Error('Preço inválido.');
+            const data = await response.json();
+
+            if (data.country !== 'BR') {
+                throw new Error(
+                    'A Nintendo não confirmou a região Brasil.'
+                );
+            }
+
+            const priceData = data.prices?.find(
+                item => String(item.title_id) === id
+            );
+
+            if (
+                !priceData?.regular_price ||
+                priceData.regular_price.currency !== 'BRL'
+            ) {
+                throw new Error(
+                    'Preço brasileiro em BRL não disponível.'
+                );
+            }
+
+            const regularPrice = Number(
+                priceData.regular_price.raw_value
+            );
+
+            if (
+                !Number.isFinite(regularPrice) ||
+                regularPrice < 0
+            ) {
+                throw new Error('Preço normal inválido.');
+            }
+
+            const discountRaw =
+                priceData.discount_price?.raw_value ??
+                priceData.sale_price?.raw_value;
+
+            const discountPrice = discountRaw != null
+                ? Number(discountRaw)
+                : null;
+
+            const discounted =
+                Number.isFinite(discountPrice) &&
+                discountPrice > 0 &&
+                discountPrice < regularPrice;
+
+            return {
+                id,
+                regularPrice,
+                value: discounted ? discountPrice : regularPrice,
+                discounted
+            };
+        }
+
+
+        // ==========================================
+        // CONTROLE DE CONSULTAS SIMULTÂNEAS
+        // ==========================================
+
+        async function runWithLimit(tasks, limit) {
+            let nextIndex = 0;
+
+            async function worker() {
+                while (nextIndex < tasks.length) {
+                    const index = nextIndex++;
+                    await tasks[index]();
                 }
+            }
+
+            const workers = Array.from(
+                { length: Math.min(limit, tasks.length) },
+                () => worker()
+            );
+
+            await Promise.all(workers);
+        }
 
 
-                // Prioriza o campo oficial discount_price.
-                // Mantém sale_price como compatibilidade.
+        // ==========================================
+        // ADICIONAR AO CARRINHO
+        // ==========================================
 
-                const discount =
-                    priceData.discount_price?.raw_value ??
-                    priceData.sale_price?.raw_value;
+        function addGame(hit, confirmedPrice, button) {
+            const id = confirmedPrice.id;
 
-                const finalPrice =
-                    discount != null
-                        ? Number(discount)
-                        : regularPrice;
+            const alreadyAdded = cart.some(
+                item => item.id === id
+            );
 
-                const value = Number.isFinite(finalPrice)
-                    ? finalPrice
-                    : regularPrice;
-
-
-                // ==========================================
-                // ADICIONAR AO CARRINHO
-                // ==========================================
-
-                if (!cart.some(item => item.id === id)) {
-                    cart.push({
-                        id,
-                        title: hit.title,
-                        price: value
-                    });
-
-                    save();
-                }
-
-                priceElement.textContent = money(value);
-
-                button.textContent = 'Adicionado';
+            if (alreadyAdded) {
+                button.textContent = 'Já está no carrinho';
+                button.disabled = true;
 
                 setStatus(
-                    `${hit.title}: preço confirmado em ${money(value)} na eShop brasileira.`,
-                    'good'
-                );
-
-            } catch (error) {
-                button.textContent = 'Tentar novamente';
-
-                setStatus(
-                    `Não foi possível adicionar ${hit.title}: ${error.message}`,
+                    `${hit.title} já está no carrinho.`,
                     'warn'
                 );
 
-            } finally {
-                button.disabled = false;
+                return;
             }
+
+            cart.push({
+                id,
+                title: hit.title,
+                price: confirmedPrice.value
+            });
+
+            save();
+
+            button.textContent = 'Adicionado';
+            button.disabled = true;
+
+            setStatus(
+                `${hit.title} foi adicionado por ${money(confirmedPrice.value)}.`,
+                'good'
+            );
         }
 
 
@@ -747,6 +865,7 @@
 
         $('#search').addEventListener('keydown', event => {
             if (event.key === 'Enter') {
+                clearTimeout(timer);
                 searchGames();
             }
         });
